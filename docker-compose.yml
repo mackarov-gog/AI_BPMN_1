@@ -1,0 +1,179 @@
+version: "3.8"
+
+services:
+  db:
+    image: postgres:17.4
+    container_name: ${CONTAINER_NAME_PREFIX}_db
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB}
+    volumes:
+      - postgres_data_local:/var/lib/postgresql/data
+      - ./database-init:/docker-entrypoint-initdb.d:ro
+    networks:
+      - app-network
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+
+  llm-app: # Ваш основной сервис приложения
+    build: # Или укажите ваш образ: image: my-llm-app:latest
+      context: ./llm
+    container_name: ${CONTAINER_NAME_PREFIX}_llm
+    expose:
+      - ${LLM_PORT}
+    # container_name: my_llm_app # Опционально
+    environment:
+      # Передаем путь к модели вашему приложению
+      # Название переменной может отличаться в вашем приложении!
+      MODEL_FILE_PATH: ${HF_MODEL_FILE_PATH} # Убедитесь, что имя файла совпадает с HF_MODEL_FILE
+      LLM_PORT: ${LLM_PORT}
+      OLLAMA_MODEL_NAME: ${OLLAMA_MODEL_NAME}
+      OLLAMA_CONTAINER_NAME: ${CONTAINER_NAME_PREFIX}_ollama
+      # Другие переменные окружения для вашего приложения...
+    volumes:
+      - model-storage:${MODEL_FOLDER} # Подключаем ТОТ ЖЕ volume к ТОМУ ЖЕ пути /models
+      - ./llm:/app
+      # Другие volumes для вашего приложения (например, код, данные)...
+      # - ./app:/app
+    depends_on:
+      - ollama
+    networks:
+      - app-network
+
+  ollama:
+    build:
+      context: ./ollama
+      dockerfile: Dockerfile # Используем наш минимальный Dockerfile на базе ollama/ollama
+    container_name: ${CONTAINER_NAME_PREFIX}_ollama
+    # Или можно без build, если Dockerfile пустой: image: ollama/ollama:latest
+    expose:
+      - "11434"
+    networks:
+      - app-network
+    volumes:
+      - ./ollama:/app # :ro - только чтение
+      # Монтируем том со скачанным GGUF (только чтение)
+      - model-storage:${MODEL_FOLDER}
+      # Том для хранения данных самого Ollama (созданные модели, манифесты)
+      - ollama-data:/root/.ollama
+    environment:
+      # --- ПЕРЕМЕННЫЕ ДЛЯ entrypoint_ollama.sh ---
+      # !!! ИМЯ ФАЙЛА ДОЛЖНО ТОЧНО СОВПАДАТЬ С HF_MODEL_FILE ВЫШЕ !!!
+      GGUF_FILE: ${HF_MODEL_FILE}
+      # !!! ВЫБЕРИТЕ ИМЯ ДЛЯ МОДЕЛИ В OLLAMA !!!
+      OLLAMA_MODEL_NAME: ${OLLAMA_MODEL_NAME}
+      HF_MODEL_FILE_PATH: ${HF_MODEL_FILE_PATH}
+      HF_MODEL_REPO: ${HF_MODEL_REPO}
+      HF_MODEL_FILE: ${HF_MODEL_FILE}
+      MODEL_PATH_IN_CONTAINER: ${MODEL_FOLDER}
+      # Переменные для управления GPU (могут не требоваться, Ollama определяет сам)
+      # NVIDIA_VISIBLE_DEVICES: all
+      # NVIDIA_DRIVER_CAPABILITIES: compute,utility
+    # entrypoint: ["/ollama_entrypoint.sh"] # Запускаем наш скрипт как точку входа
+    # restart: unless-stopped # Перезапускать Ollama, если он упадет
+    # --- КОНФИГУРАЦИЯ ДЛЯ ДОСТУПА К GPU NVIDIA ---
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu] # Обязательно 'gpu'
+
+  stt:
+    build:
+      context: ./stt
+    container_name: ${CONTAINER_NAME_PREFIX}_stt
+    restart: unless-stopped
+    volumes:
+      - ./stt:/app
+      - ./stt/gunicorn_conf.py:/app/gunicorn_conf.py
+    expose:
+      - ${STT_PORT}
+    environment:
+      WHISPER_MODEL_SIZE: ${WHISPER_MODEL_SIZE}
+      STT_PORT: ${STT_PORT}
+    networks:
+      - app-network
+
+  backend:
+    build:
+      context: ./backend
+    container_name: ${CONTAINER_NAME_PREFIX}_backend
+    restart: unless-stopped
+    depends_on:
+      - db
+      - stt
+      - llm-app
+      - ollama
+    environment:
+      DB_USER: ${DB_USER}
+      DB_PASSWORD: ${DB_PASSWORD}
+      DB_NAME: ${DB_NAME}
+      DB_HOST: ${DB_HOST}
+      DB_PORT: ${DB_PORT}
+      FLASK_SECRET_KEY: ${FLASK_SECRET_KEY}
+      PYTHONUNBUFFERED: 1
+      FLASK_ENV: development
+      GUNICORN_RELOAD: "true"
+      STT_HOSTNAME: stt
+      STT_PORT: ${STT_PORT}
+      BACKEND_PORT: ${BACKEND_PORT}
+      PERSISTENT_STORAGE_PATH: /persistent_data
+      LLM_PORT: ${LLM_PORT}
+      LLM_HOSTNAME: llm-app
+    expose:
+      - ${BACKEND_PORT}
+    volumes:
+      - ./backend:/app
+      - ./backend/gunicorn_conf.py:/app/gunicorn_conf.py
+      - backend_chat_data_local:/persistent_data
+    networks:
+      - app-network
+
+  frontend:
+    build:
+      context: ./frontend
+    container_name: ${CONTAINER_NAME_PREFIX}_frontend
+    restart: unless-stopped
+    depends_on:
+      - backend
+    ports:
+      - "${FRONTEND_PORT:-8080}:80"
+    networks:
+      - app-network
+    environment:
+      BACKEND_HOSTNAME: backend
+      BACKEND_PORT: ${BACKEND_PORT}
+
+  pgadmin:
+    image: dpage/pgadmin4:latest
+    container_name: ${CONTAINER_NAME_PREFIX}_pgadmin
+    restart: unless-stopped
+    environment:
+      PGADMIN_DEFAULT_EMAIL: ${PGADMIN_DEFAULT_EMAIL}
+      PGADMIN_DEFAULT_PASSWORD: ${PGADMIN_DEFAULT_PASSWORD}
+    volumes:
+      - pgadmin_data_local:/var/lib/pgadmin
+    ports:
+      - "${PGADMIN_PORT:-5050}:80"
+    depends_on:
+      - db
+    networks:
+      - app-network
+
+volumes:
+  postgres_data_local:
+  pgadmin_data_local:
+  backend_chat_data_local:
+  model-storage:
+    driver: local
+  ollama-data:
+    driver: local
+
+networks:
+  app-network:
+    driver: bridge
+    name: ${CONTAINER_NAME_PREFIX}_network
